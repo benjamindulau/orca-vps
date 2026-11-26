@@ -171,6 +171,11 @@ load_config() {
   WG_SERVER_IP_CONFIG="${WG_SERVER_IP:-}"
   WG_PEERS_CONFIG="${WG_PEERS-__défaut__}"
   WG_PORT="${WG_PORT:-51820}"
+  # MTU du tunnel. 1280 est la MTU minimale que tout lien IPv6 doit garantir :
+  # elle passe partout, y compris en 4G et en partage de connexion, où la
+  # valeur par défaut de WireGuard (1420) fait perdre les gros paquets sans
+  # erreur (SSH bloqué pendant l'échange de clés, sorties volumineuses figées).
+  WG_MTU="${WG_MTU:-1280}"
   PUBLIC_ENDPOINT="${PUBLIC_ENDPOINT:-}"
   ORCA_PORT="${ORCA_PORT:-6768}"
   ORCA_INSTALL_METHOD="${ORCA_INSTALL_METHOD:-deb}"
@@ -194,6 +199,9 @@ load_config() {
   valid_wg_net "$WG_NET" || die "WG_NET invalide : $WG_NET (attendu : un réseau privé comme 10.8.1.0/24, préfixe de /16 à /29)."
   derive_wg_settings
   is_port "$WG_PORT" || die "WG_PORT invalide : $WG_PORT"
+  if ! [[ "$WG_MTU" =~ ^[0-9]+$ ]] || [ "$WG_MTU" -lt 1280 ] || [ "$WG_MTU" -gt 1420 ]; then
+    die "WG_MTU invalide : $WG_MTU (de 1280 à 1420)."
+  fi
   is_port "$ORCA_PORT" || die "ORCA_PORT invalide : $ORCA_PORT"
   case "$ORCA_INSTALL_METHOD" in deb|tarball) ;; *) die "ORCA_INSTALL_METHOD doit valoir deb ou tarball." ;; esac
   case "$CLAUDE_AUTH" in login|token) ;; *) die "CLAUDE_AUTH doit valoir login ou token." ;; esac
@@ -440,6 +448,7 @@ client_config() {
 [Interface]
 PrivateKey = $private_key
 Address = $ip/32
+MTU = $WG_MTU
 
 [Peer]
 PublicKey = $(cat "$WG_DIR/server.pub")
@@ -538,8 +547,13 @@ next_free_peer_ip() {
   die "plus d'adresse libre dans $WG_NET."
 }
 
+# Règle qui ramène le MSS des connexions TCP routées vers le tunnel (trafic
+# des conteneurs vers les appareils) à ce que la MTU du tunnel laisse passer.
+mss_rule() { printf '%s' "FORWARD -o $1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"; }
+
 render_wg_conf() {
-  local state ip key
+  local state ip key rule
+  rule="$(mss_rule %i)"
   cat <<EOF
 # Géré par orca-vps (bootstrap.sh). Ne pas modifier à la main :
 # ajoute un appareil avec « orca-vps add-peer <nom> ».
@@ -547,6 +561,11 @@ render_wg_conf() {
 Address = $WG_SERVER_IP/$WG_PREFIX
 ListenPort = $WG_PORT
 PrivateKey = $(cat "$WG_DIR/server.key")
+MTU = $WG_MTU
+PostUp = iptables -t mangle -C $rule 2>/dev/null || iptables -t mangle -A $rule
+PostUp = ip6tables -t mangle -C $rule 2>/dev/null || ip6tables -t mangle -A $rule 2>/dev/null || true
+PostDown = iptables -t mangle -D $rule 2>/dev/null || true
+PostDown = ip6tables -t mangle -D $rule 2>/dev/null || true
 EOF
   for state in "$PEERS_DIR"/*; do
     [ -f "$state" ] || continue
@@ -581,6 +600,39 @@ apply_wg_conf() {
   systemctl enable --now "wg-quick@$WG_IF" >/dev/null 2>&1 || systemctl enable --now "wg-quick@$WG_IF"
 }
 
+# Applique la MTU et le réglage du MSS à l'interface déjà montée, sans la
+# relancer : une session SSH ouverte par le tunnel n'est pas coupée. Au
+# prochain démarrage, wg-quick les reprend de wg0.conf.
+apply_wg_runtime() {
+  local current rule ipt
+  ip link show "$WG_IF" >/dev/null 2>&1 || return 0
+  current="$(cat "/sys/class/net/$WG_IF/mtu")"
+  if [ "$current" != "$WG_MTU" ]; then
+    ip link set dev "$WG_IF" mtu "$WG_MTU"
+    info "MTU de $WG_IF : $current → $WG_MTU, appliquée à chaud."
+  fi
+  rule="$(mss_rule "$WG_IF")"
+  for ipt in iptables ip6tables; do
+    command -v "$ipt" >/dev/null 2>&1 || continue
+    # shellcheck disable=SC2086  # la règle est une liste d'arguments
+    "$ipt" -w -t mangle -C $rule 2>/dev/null || "$ipt" -w -t mangle -A $rule 2>/dev/null \
+      || warn "$ipt : réglage du MSS non appliqué."
+  done
+}
+
+# Met la MTU à jour dans les configurations clientes encore sur le serveur.
+update_client_configs_mtu() {
+  local conf
+  for conf in "$CLIENTS_DIR"/*.conf; do
+    [ -f "$conf" ] || continue
+    if grep -q '^MTU = ' "$conf"; then
+      grep -qx "MTU = $WG_MTU" "$conf" || sed -i "s/^MTU = .*/MTU = $WG_MTU/" "$conf"
+    else
+      sed -i "/^Address = /a MTU = $WG_MTU" "$conf"
+    fi
+  done
+}
+
 # Affiche la configuration d'un appareil sur le terminal, jamais dans le journal.
 show_peer() {
   local name=$1 conf="$CLIENTS_DIR/$1.conf" ip key
@@ -600,7 +652,8 @@ show_peer() {
     tty_out ""
     tty_out "Cas 1 : l'appareil a déjà un tunnel WireGuard (autre VPS Orca). L'application n'active"
     tty_out "qu'un tunnel à la fois : ajoute ce serveur au tunnel existant. Sa ligne Address doit"
-    tty_out "valoir $ip/32, la même adresse que sur tes autres VPS. Ajoute ce bloc à la fin :"
+    tty_out "valoir $ip/32, la même adresse que sur tes autres VPS, et sa section [Interface]"
+    tty_out "contenir « MTU = $WG_MTU ». Ajoute ce bloc à la fin :"
     tty_out ""
     client_config "$ip" "" | sed -n '/^\[Peer\]/,$p' >&3
     tty_out ""
@@ -1043,9 +1096,11 @@ phase_wireguard() {
       ensure_peer "$(basename "$state")" "$(next_free_peer_ip)"
     fi
   done
+  update_client_configs_mtu
   apply_wg_conf
   ip link show "$WG_IF" >/dev/null 2>&1 || die "l'interface $WG_IF n'est pas montée."
-  info "Tunnel $WG_IF actif sur $WG_SERVER_IP/$WG_PREFIX, port UDP $WG_PORT."
+  apply_wg_runtime
+  info "Tunnel $WG_IF actif sur $WG_SERVER_IP/$WG_PREFIX, port UDP $WG_PORT, MTU $WG_MTU."
 }
 
 phase_firewall() {
@@ -1463,6 +1518,7 @@ phase_summary() {
 
   printf '\nÉtapes manuelles restantes :\n\n'
   printf '  %s. Importer la configuration WireGuard sur chaque appareil, puis activer le tunnel :\n' "$step"; step=$((step + 1))
+  printf '       (tunnel déjà en place sur l'\''appareil : y ajouter « MTU = %s » dans la section [Interface])\n' "$WG_MTU"
   for state in "$PEERS_DIR"/*; do
     [ -f "$state" ] || continue
     printf '       sudo orca-vps add-peer %s    (affiche la configuration%s)\n' "$(basename "$state")" \
@@ -1624,6 +1680,42 @@ verify_firewall() {
   fi
 }
 
+verify_mtu() {
+  local current now key ts ip state tested=0 size
+  current="$(cat "/sys/class/net/$WG_IF/mtu" 2>/dev/null)"
+  if [ "$current" = "$WG_MTU" ] && grep -qx "MTU = $WG_MTU" "$WG_DIR/$WG_IF.conf" 2>/dev/null; then
+    ok "MTU du tunnel : $WG_MTU (interface et $WG_IF.conf)"
+  else
+    ko "MTU du tunnel : ${current:-inconnue} sur l'interface, $WG_MTU attendue (orca-vps install --only wireguard)"
+  fi
+  # shellcheck disable=SC2046  # la règle est une liste d'arguments
+  if iptables -w -t mangle -C $(mss_rule "$WG_IF") 2>/dev/null; then
+    ok "Réglage du MSS en place pour le trafic routé vers le tunnel"
+  else
+    ko "Réglage du MSS absent (orca-vps install --only wireguard)"
+  fi
+  # Un paquet de la taille de la MTU, fragmentation interdite, doit atteindre
+  # chaque appareil connecté.
+  size=$(( WG_MTU - 28 ))
+  now="$(date +%s)"
+  while read -r key ts; do
+    if [ -z "$key" ] || [ "${ts:-0}" -eq 0 ] || [ $(( now - ts )) -gt 180 ]; then continue; fi
+    for state in "$PEERS_DIR"/*; do
+      [ -f "$state" ] || continue
+      if [ "$(cut -d' ' -f2 "$state")" = "$key" ]; then
+        ip="$(cut -d' ' -f1 "$state")"
+        tested=1
+        if ping -M "do" -c 2 -W 2 -s "$size" "$ip" >/dev/null 2>&1; then
+          ok "Paquet de $WG_MTU octets vers $(basename "$state") ($ip) : passe"
+        else
+          caution "Paquet de $WG_MTU octets vers $(basename "$state") ($ip) : sans réponse (appareil en veille, ou MTU absente de son tunnel)"
+        fi
+      fi
+    done
+  done < <(wg show "$WG_IF" latest-handshakes 2>/dev/null)
+  [ "$tested" -eq 1 ] || caution "MTU : aucun appareil connecté pour tester un paquet de $WG_MTU octets"
+}
+
 cmd_verify() {
   local out pid env_dump peers groups
   CURRENT_PHASE=verify
@@ -1645,6 +1737,7 @@ cmd_verify() {
     ko "Tunnel $WG_IF absent"
   fi
   systemctl is-enabled --quiet "wg-quick@$WG_IF"; verdict $? "Tunnel relancé au démarrage" "wg-quick@$WG_IF n'est pas activé au démarrage"
+  verify_mtu
 
   verify_firewall
   verify_listeners

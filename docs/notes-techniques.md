@@ -37,6 +37,7 @@ Le blocage passe par `/etc/hosts`. Après blocage, une capture de trois minutes 
 
 - L'application WireGuard n'active qu'un tunnel à la fois, sur ordinateur comme sur téléphone.
 - macOS n'émet que depuis la première adresse d'un tunnel. Un appareil garde donc une seule adresse, la même sur tous les VPS, et chaque VPS a sa propre adresse dans un réseau commun.
+- La MTU du tunnel est fixée à 1280, la MTU minimale que tout lien IPv6 doit garantir : elle passe en 4G et en partage de connexion, là où la valeur par défaut (1420) fait perdre les gros paquets sans erreur. Le MSS du trafic TCP routé vers le tunnel (conteneurs vers appareils) est ramené à cette MTU par une règle `TCPMSS --clamp-mss-to-pmtu`, posée par `PostUp` et retirée par `PostDown`.
 - Le script reprend un serveur installé à la main : appareils déjà déclarés dans `wg0.conf`, adresse du tunnel, identité Git.
 
 ## Non vérifié

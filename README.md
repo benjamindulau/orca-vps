@@ -162,9 +162,29 @@ L'application WireGuard n'active qu'un tunnel à la fois : pour un appareil déj
    sudo orca-vps add-peer mac --pubkey <clé publique>
    ```
 
-3. Dans WireGuard, modifier le tunnel existant et y ajouter le bloc `[Peer]` affiché par le script.
+3. Dans WireGuard, modifier le tunnel existant : ajouter `MTU = 1280` dans la section `[Interface]` si la ligne n'y est pas, puis le bloc `[Peer]` affiché par le script.
 
 Les VPS ne se voient pas entre eux.
+
+## MTU du tunnel
+
+Le tunnel utilise une MTU de **1280** (`WG_MTU`), côté serveur comme dans les configurations clientes générées. La valeur par défaut de WireGuard (1420) est trop haute pour certains réseaux mobiles : en 4G ou en partage de connexion, les gros paquets sont perdus sans erreur et `ssh` reste bloqué sur `expecting SSH2_MSG_KEX_ECDH_REPLY`.
+
+Un tunnel client créé avant ce réglage, ou à la main, doit recevoir la même valeur dans sa section `[Interface]` :
+
+```ini
+MTU = 1280
+```
+
+Sur un VPS déjà installé, relancer `install` applique la MTU à chaud, sans couper le tunnel. Contrôle :
+
+```bash
+ip link show wg0                          # doit afficher « mtu 1280 »
+ping -M do -s 1252 <adresse de l'appareil>   # depuis le VPS, doit répondre
+ping -D -s 1252 10.8.0.1                  # depuis un Mac relié au tunnel
+```
+
+`sudo orca-vps verify` fait les deux premiers contrôles.
 
 ## Sécurité
 
@@ -199,6 +219,7 @@ Dans `compose.yaml`, publier les ports sous la forme `"${WT_BIND}:${WEB_PORT}:80
 | `orca: command not found` | Sous Linux, la commande s'appelle `orca-ide`. |
 | `Syntax error: redirection unexpected` | Lancer le script avec `bash`, pas `sh`. |
 | `Connection refused` sur le port 22 pendant `install` | La mise à jour d'OpenSSH ferme le port une minute. La session en cours continue. |
+| `ssh` bloqué sur `expecting SSH2_MSG_KEX_ECDH_REPLY` en 4G | MTU du tunnel trop haute : voir [MTU du tunnel](#mtu-du-tunnel). |
 | Le tunnel ne monte pas | Ouvrir le port UDP 51820 dans le pare-feu de l'hébergeur. |
 | VPS derrière un NAT (AWS, GCP, Oracle) | Le script demande l'adresse publique, ou la lit dans `PUBLIC_ENDPOINT`. |
 | L'hébergeur n'a donné qu'un mot de passe | Installer d'abord une clé : `ssh-copy-id <compte>@<ip-publique>`. |
